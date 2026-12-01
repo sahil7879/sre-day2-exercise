@@ -1,0 +1,102 @@
+name: Operations delivery lab
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: Lab scenario
+        required: true
+        default: baseline
+        type: choice
+        options:
+          - baseline
+          - invalid_settings
+          - bad_response
+permissions:
+  contents: read
+env:
+  RELEASE_ID: run-${{ github.run_id }}-${{ github.run_attempt }}
+jobs:
+  build_package:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build test and package the known-good baseline
+        working-directory: pipeline_lab
+        run: |
+          python3 -m compileall -q .
+          python3 -c 'import app; print(app.load_settings())'
+          python3 release.py package dist v1.0.0
+      - name: Build and validate candidate
+        working-directory: pipeline_lab
+        env:
+          SCENARIO: ${{ inputs.scenario }}
+        run: |
+          case "$SCENARIO" in
+            invalid_settings)
+              sed -i -E 's/"timeout_seconds": *[0-9]+/"timeout_seconds": 0/' settings.json
+              ;;
+            bad_response)
+              sed -i 's/operations ready/maintenance mode/' settings.json
+              ;;
+            baseline)
+              ;;
+            *)
+              printf 'Unexpected scenario: %s\n' "$SCENARIO" >&2
+              exit 2
+              ;;
+          esac
+          python3 -m compileall -q .
+          python3 -c 'import app; print(app.load_settings())'
+      - name: Package candidate
+        working-directory: pipeline_lab
+        run: |
+          python3 release.py package dist "$RELEASE_ID"
+          sha256sum dist/*.zip
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ops-release
+          path: pipeline_lab/dist/*.zip
+          if-no-files-found: error
+  deploy_verify:
+    needs: build_package
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEPLOY_ENV: training
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: ops-release
+          path: bundle
+      - name: Deploy and verify the baseline
+        run: |
+          python3 pipeline_lab/release.py deploy \
+            bundle/ops-app-v1.0.0.zip "$RUNNER_TEMP/ops-deploy"
+          python3 pipeline_lab/smoke.py \
+            "$RUNNER_TEMP/ops-deploy" v1.0.0 training 'operations ready'
+      - name: Deploy candidate
+        run: |
+          python3 pipeline_lab/release.py deploy \
+            "bundle/ops-app-$RELEASE_ID.zip" "$RUNNER_TEMP/ops-deploy"
+      - name: Candidate smoke
+        id: candidate_smoke
+        run: |
+          python3 pipeline_lab/smoke.py \
+            "$RUNNER_TEMP/ops-deploy" "$RELEASE_ID" training 'operations ready'
+      - name: Roll back and verify the baseline
+        if: ${{ failure() && steps.candidate_smoke.outcome == 'failure' }}
+        run: |
+          python3 pipeline_lab/release.py activate \
+            "$RUNNER_TEMP/ops-deploy" v1.0.0
+          python3 pipeline_lab/smoke.py \
+            "$RUNNER_TEMP/ops-deploy" v1.0.0 training 'operations ready'
